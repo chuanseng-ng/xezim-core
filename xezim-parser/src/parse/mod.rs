@@ -2,6 +2,7 @@
 
 mod declarations;
 mod expressions;
+mod global_clock;
 mod helpers;
 mod items;
 mod lets;
@@ -95,6 +96,9 @@ pub struct Parser<'a> {
     /// prototypes read so far, by name. A definition written `module m(.*);`
     /// takes its ports from the prototype.
     pub(super) extern_ports: std::collections::HashMap<String, crate::ast::module::PortList>,
+    /// §14.14: the global clocking of the design element being parsed, found
+    /// by a look-ahead when its header was read (see `global_clock.rs`).
+    pub(super) global_clock: Option<global_clock::GlobalClock>,
 }
 
 impl<'a> Parser<'a> {
@@ -257,6 +261,7 @@ impl<'a> Parser<'a> {
             let_live: 0,
             rs_values: Vec::new(),
             extern_ports: std::collections::HashMap::new(),
+            global_clock: None,
         }
     }
 
