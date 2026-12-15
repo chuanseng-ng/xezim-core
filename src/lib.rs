@@ -134,7 +134,8 @@ pub use sv_parser::{self, ParseResult, ast, diagnostics, lexer, parse, preproces
 pub use value::Value;
 
 /// Magic bytes identifying a xezim compiled artifact.
-/// Version byte: \x20 = \x1f + ContinuousAssignment.origin (source span
+/// Version byte: \x21 = \x20 + ElaboratedModule.alias_slice_groups
+/// (§10.11 bit-overlay select/concat aliases, item 10); \x20 = \x1f + ContinuousAssignment.origin (source span
 /// and scope of an `assign` or net declaration assignment, for code
 /// coverage); \x1f = \x1e + PackageItem::Covergroup (package and
 /// file-scope covergroups, §19.3), CoverBin.array_size, TransStep transitions,
@@ -401,10 +402,20 @@ pub use value::Value;
 ///         v0x86: constant-function calls under a select, member selects of a call, nested
 ///         struct-member reads and writes in a constant function, and a part-select of a
 ///         parameter bounding a dimension fold at elaboration (§7.2.1, §11.5.1, §13.4.3, #341).
-///         v0x87: instance-array port actuals split per element through typedef'd packed and
+///         v0x87: ElaboratedModule.net_types — the declared §6.6.2 built-in net type of every
+///         net, added to enforce the §10.11 net-alias type-compatibility rule.
+///         v0x88: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+///         v0x89: procedural block parameter dimensions, checker event actuals,
+///         first_match items, unpacked struct imports and non-ANSI output initializers.
+///         v0x8a: generated local dimensions and patterns, constant-function array returns,
+///         and instance arrays with dimensions inherited from a typedef.
+///         v0x8b: scoped constant calls, member widths, implicit generate connections,
+///         and element part-select folding (§7.4.6, §13.4.3, §20.6.2, §23.9).
+///         v0x8c: wildcard extern headers preserve declared parameters and port expressions,
+///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -3057,11 +3068,18 @@ fn parse_and_elaborate(
     }
 
     // §13.4.3/§6.24.1: constant folding distinguishes a retained `$unit`
-    // function from a function the module declares itself.
+    // function from a function the module declares itself. §3.12.1: the
+    // same sites mark the bare table entries that are `$unit` copies (of
+    // functions AND tasks), for `%m` scope resolution.
     elaborate::set_unit_function_sites(
         top_level_functions
             .iter()
             .map(|f| (f.name.name.name.clone(), f.span.start, f.span.end))
+            .chain(
+                top_level_tasks
+                    .iter()
+                    .map(|t| (t.name.name.name.clone(), t.span.start, t.span.end)),
+            )
             .collect(),
     );
 
@@ -3900,24 +3918,14 @@ fn parse_and_elaborate(
             Value,
             crate::hasher::DeterministicState,
         > = Default::default();
-        for pd in &top_level_params {
-            if let ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
-                for a in assignments {
-                    if let Some(init) = &a.init {
-                        if let Some(v) =
-                            elaborate::const_eval_i64_with_params(init, Some(&unit_params))
-                        {
-                            let mut val = Value::from_u64(v as u64, 32);
-                            val.is_signed = true;
-                            unit_params.insert(a.name.name.clone(), val);
-                        }
-                    }
-                }
-            }
-        }
         {
             type PTable =
                 std::collections::HashMap<String, Value, crate::hasher::DeterministicState>;
+            // §6.20.2: the $unit parameters, each with its declared type, as
+            // a package's are below.
+            for pd in &top_level_params {
+                eval_params_into(pd, &mut unit_params);
+            }
             /// The package an expression belongs to and its own parameters
             /// declared so far (§26.3).
             struct PkgScope<'a> {
@@ -4123,37 +4131,45 @@ fn parse_and_elaborate(
                         // A later same-named parameter replaces an earlier one.
                         table.remove(&a.name.name);
                         if let Some(init) = &a.init {
-                            if let Some(v) =
-                                early_integer(init, table)
-                                && holds_unchanged(data_type, v, table)
+                            if let Some(v) = early_integer(init, table)
+                                && let Some((width, signed)) = held_shape(data_type, init, v, table)
                             {
-                                let mut val = Value::from_u64(v as u64, 32);
-                                val.is_signed = true;
-                                table.insert(a.name.name.clone(), val);
+                                // §6.20.2: the parameter has its declared
+                                // type, so a self-determined use
+                                // (`{16'h6e5d, F0}`) sees its own width.
+                                let mut val = Value::from_u64(v as u64, 64);
+                                val.is_signed = signed;
+                                table.insert(a.name.name.clone(), val.resize(width));
                             }
                         }
                     }
                 }
             }
-            /// §6.20.2: whether a parameter of type `dt` holds the integer `v`
-            /// unchanged, so the early fold may use it: the value fits the
-            /// declared integer atom or one-dimensional vector (its range
-            /// foldable here), or the parameter is untyped and the value fits
-            /// 32 bits. Any other type, or a value the type would truncate or
+            /// §6.20.2: the width and signedness of a parameter of type `dt`
+            /// that holds the integer `v` unchanged, so the early fold may use
+            /// it: the value fits the declared integer atom or one-dimensional
+            /// vector (its range foldable here), or the parameter is untyped
+            /// and takes the type of its value `init` (an unsized one is 32
+            /// bits). Any other type, or a value the type would truncate or
             /// re-sign (`localparam byte LO = 2147483646`), is left to the
             /// typed evaluation in the package scope.
-            fn holds_unchanged(dt: &ast::types::DataType, v: i64, table: &PTable) -> bool {
+            fn held_shape(
+                dt: &ast::types::DataType,
+                init: &ast::expr::Expression,
+                v: i64,
+                table: &PTable,
+            ) -> Option<(u32, bool)> {
                 use ast::types::{DataType as D, IntegerAtomType as A, PackedDimension as P};
                 let fits = |w: u32, signed: bool| {
-                    if w >= 64 {
-                        return signed || v >= 0;
-                    }
-                    if signed {
+                    let held = if w >= 64 {
+                        signed || v >= 0
+                    } else if signed {
                         let half = 1i64 << (w - 1);
                         (-half..half).contains(&v)
                     } else {
-                        (0..(1i64 << w)).contains(&v)
-                    }
+                        (0..(1i128 << w)).contains(&i128::from(v))
+                    };
+                    held.then_some((w, signed))
                 };
                 let signed_of = |s: &Option<ast::types::Signing>, default: bool| match s {
                     Some(ast::types::Signing::Signed) => true,
@@ -4167,14 +4183,15 @@ fn parse_and_elaborate(
                             elaborate::const_eval_i64_with_params(left, Some(table)),
                             elaborate::const_eval_i64_with_params(right, Some(table)),
                         ) {
-                            (Some(l), Some(r)) => fits(
-                                ((l - r).unsigned_abs() + 1).min(64) as u32,
-                                signed_of(signing, false),
-                            ),
-                            _ => false,
+                            (Some(l), Some(r)) => l
+                                .abs_diff(r)
+                                .checked_add(1)
+                                .and_then(|width| u32::try_from(width).ok())
+                                .and_then(|w| fits(w, signed_of(signing, false))),
+                            _ => None,
                         }
                     }
-                    _ => false,
+                    _ => None,
                 };
                 match dt {
                     D::Implicit {
@@ -4183,7 +4200,13 @@ fn parse_and_elaborate(
                         ..
                     } => {
                         if dimensions.is_empty() {
-                            fits(32, true)
+                            // `parameter U = 16'hf97d;` is 16 bits wide.
+                            let own = elaborate::eval_const_expr_val_env(init, table);
+                            if own.is_real || own.is_fill || !(1..=64).contains(&own.width) {
+                                fits(32, signed_of(signing, true))
+                            } else {
+                                fits(own.width, signed_of(signing, own.is_signed))
+                            }
                         } else {
                             vector(dimensions, signing)
                         }
@@ -4203,7 +4226,7 @@ fn parse_and_elaborate(
                         };
                         fits(w, signed_of(signing, default))
                     }
-                    _ => false,
+                    _ => None,
                 }
             }
             // $unit typedefs fold against the $unit params.
@@ -4656,7 +4679,11 @@ fn parse_and_elaborate(
     // The unification renames the group's members onto one name, so their
     // drivers resolve together and every read of any of them sees the
     // resolved value.
-    elaborate::unify_alias_nets(&mut elab);
+    elaborate::unify_alias_nets(&mut elab)?;
+    // §10.11 bit-overlay aliases (constant_select / concat members): partition
+    // participating nets into cells, reassemble them and retarget their
+    // drivers so aliased bits share one wire.
+    elaborate::apply_alias_overlays(&mut elab);
     // §6.6.1: a net with several continuous drivers resolves them all.
     elaborate::resolve_multi_driver_nets(&mut elab);
     elab_phase("net delays and multi-driver nets", &mut phase_t);

@@ -739,7 +739,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     let mut out = if v.is_real {
                         Value::from_real_wrapped(v.to_f64(), w)
                     } else {
-                        v.resize(w)
+                        v.resize_for_assign(w)
                     };
                     out.is_signed = false;
                     return out;
@@ -753,7 +753,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     let mut out = if v.is_real {
                         Value::from_real_wrapped(v.to_f64(), w)
                     } else {
-                        v.resize(w)
+                        v.resize_for_assign(w)
                     };
                     out.is_signed = signed;
                     return out;
@@ -809,7 +809,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 let mut out = if v.is_real {
                     Value::from_real_wrapped(v.to_f64(), w)
                 } else {
-                    v.resize(w)
+                    v.resize_for_assign(w)
                 };
                 out.is_signed = is_type_signed(dt);
                 out
@@ -1328,6 +1328,12 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 crate::ast::expr::RangeKind::IndexedUp => (l + r - 1, l),
                 crate::ast::expr::RangeKind::IndexedDown => (l, l - r + 1),
             };
+            // §7.4.6: on a multi-dimensional packed parameter (`logic
+            // [255:0][2:0] Q`) the range counts elements, so `Q[7:0]` is
+            // 24 bits; slicing bits gave the low 8.
+            if let Some(slice) = const_packed_array_slice(base, &base_val, lo, hi, params) {
+                return slice;
+            }
             if lo >= 0 && hi >= lo && (hi as u32) < base_val.width {
                 base_val.range_select(hi as usize, lo as usize)
             } else {
