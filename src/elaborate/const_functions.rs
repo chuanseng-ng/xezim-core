@@ -465,7 +465,8 @@ fn const_fn_array_key(name: &str, t: &[i64]) -> String {
 
 /// §13.4.1: a const function's result — a scalar Value, or the elements of a
 /// typedef'd unpacked-array return in assignment-pattern order (left bound
-/// first), folded to literal expressions.
+/// first), folded to literal expressions: one item per index of the
+/// outermost dimension, each a row pattern when there are more dimensions.
 pub(super) enum ConstFnResult {
     Scalar(Value),
     Array(Vec<Expression>),
@@ -1647,6 +1648,22 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             let v = locals.get(&const_fn_array_key(&fname, t))?;
             items.push(const_value_literal(v, fd.name.span)?);
         }
+        // §10.9.1: a pattern for a multi-dimensional array nests one pattern
+        // level per unpacked dimension, so group the elements into rows from
+        // the innermost dimension out.
+        for dim in nd[1..].iter().rev() {
+            items = items
+                .chunks(dim.len().max(1))
+                .map(|row| {
+                    Expression::new(
+                        ExprKind::AssignmentPattern(
+                            row.iter().cloned().map(AssignmentPatternItem::Ordered).collect(),
+                        ),
+                        fd.name.span,
+                    )
+                })
+                .collect();
+        }
         return Some(ConstFnResult::Array(items));
     }
     let v = locals.remove(&fname)?;
@@ -1847,12 +1864,27 @@ thread_local! {
     /// `CONST_FN_LOCAL_TYPES`.
     pub(super) static CONST_FN_LOCAL_FUNCS: std::cell::RefCell<Option<HashSet<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// The declarations of the functions the instance being elaborated
+    /// declares ITSELF, by bare name. `elab.functions` is keyed by the bare
+    /// name design-wide and `insert_if_absent_with` keeps the first one, so
+    /// two modules that each define a helper of the same name (verilog-axi's
+    /// `axi_interconnect` and an `axi_apb_bridge` both declare
+    /// `calcBaseAddrs`) folded a call in one module through the OTHER's body —
+    /// with mismatched parameters, which collapsed a 128-bit address map to a
+    /// 32-bit zero and mis-decoded every APB slave. A call the instance
+    /// declares at its own scope resolves here first.
+    pub(super) static CONST_FN_LOCAL_BODIES:
+        std::cell::RefCell<Option<HashMap<String, FunctionDeclaration>>> =
+        const { std::cell::RefCell::new(None) };
     /// Set while a `$unit` constant function called from inside an instance
     /// is folded: its bare cast targets resolve in `CONST_FN_UNIT_TYPES`.
     pub(super) static CONST_FN_IN_UNIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// (name, span start, span end) of each `$unit` function. They are
-    /// injected into every module's items, where they look like the
-    /// module's own; see `set_unit_function_sites`.
+    /// (name, span start, span end) of each `$unit` function or task. They
+    /// are injected into every module's items, where they look like the
+    /// module's own; see `set_unit_function_sites`. Besides constant
+    /// folding, the end-of-elaboration pass marks the bare entries that
+    /// are these copies (`ElaboratedModule::unit_subr_scope`), so `%m`
+    /// inside one renders at unit scope.
     pub(super) static UNIT_FUNCTION_SITES: std::cell::RefCell<HashSet<(String, u32, u32)>> =
         std::cell::RefCell::new(HashSet::default());
     /// The `$unit` typedefs' declared types, taken once they are all
@@ -1930,9 +1962,9 @@ fn const_fn_local_typedef(name: &str, elab: &ElaboratedModule) -> Option<DataTyp
     })
 }
 
-/// Record the `$unit` functions of the design being elaborated (name and
-/// declaration span), so an injected copy in a module is not taken for a
-/// function the module declares itself.
+/// Record the `$unit` functions and tasks of the design being elaborated
+/// (name and declaration span), so an injected copy in a module is not
+/// taken for a subroutine the module declares itself.
 pub(crate) fn set_unit_function_sites(sites: HashSet<(String, u32, u32)>) {
     UNIT_FUNCTION_SITES.with(|c| *c.borrow_mut() = sites);
 }
@@ -2325,26 +2357,45 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     return None;
                 }
             };
-            let (resolved_key, fd_ref) = match scoped_key
-                .as_deref()
-                .and_then(|k| elab.functions.get_key_value(k))
-                .or_else(|| elab.functions.get_key_value(&fname))
-            {
-                Some((k, fd)) => (k.as_str(), fd),
-                None => {
-                    param_trace("const-fn:MISS", &fname, "no function registration");
-                    return None;
-                }
+            // §13.4.3: a call the instance declares at its own scope is that
+            // declaration, not whichever same-named function registered
+            // first design-wide (`calcBaseAddrs` in verilog-axi's
+            // `axi_interconnect` and in `axi_apb_bridge` are different
+            // functions with different parameters).
+            let local_fd = if scoped_key.is_none() {
+                CONST_FN_LOCAL_BODIES.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|bodies| bodies.get(&fname).cloned())
+                })
+            } else {
+                None
             };
             let mut owned_fd;
-            let fd = if let Some(items) = crate::ast::cache::without_scope_caches(|| {
-                elab.materialize_function_body(resolved_key, fd_ref)
-            }) {
-                owned_fd = fd_ref.clone();
-                owned_fd.items = items;
+            let fd: &FunctionDeclaration = if let Some(local_fd) = local_fd {
+                owned_fd = local_fd;
                 &owned_fd
             } else {
-                fd_ref
+                let (resolved_key, fd_ref) = match scoped_key
+                    .as_deref()
+                    .and_then(|k| elab.functions.get_key_value(k))
+                    .or_else(|| elab.functions.get_key_value(&fname))
+                {
+                    Some((k, fd)) => (k.as_str(), fd),
+                    None => {
+                        param_trace("const-fn:MISS", &fname, "no function registration");
+                        return None;
+                    }
+                };
+                if let Some(items) = crate::ast::cache::without_scope_caches(|| {
+                    elab.materialize_function_body(resolved_key, fd_ref)
+                }) {
+                    owned_fd = fd_ref.clone();
+                    owned_fd.items = items;
+                    &owned_fd
+                } else {
+                    fd_ref
+                }
             };
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
@@ -2390,7 +2441,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
             let prev_in_unit = CONST_FN_IN_UNIT.with(|c| c.replace(foreign));
             let prev_owner = CONST_FN_PACKAGE.with(|c| c.replace(owner));
-    let v = eval_const_user_function(&fd, &argv, params, elab, depth);
+            let v = eval_const_user_function(&fd, &argv, params, elab, depth);
             CONST_FN_PACKAGE.with(|c| *c.borrow_mut() = prev_owner);
             CONST_FN_IN_UNIT.with(|c| c.set(prev_in_unit));
             match v? {

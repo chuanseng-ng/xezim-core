@@ -1862,7 +1862,12 @@ pub(super) fn inline_instantiation_items(
                     }
                 });
                 // Its own functions, not the `$unit` ones injected into it.
-                let local_funcs: HashSet<String> = UNIT_FUNCTION_SITES.with(|u| {
+                // The bodies go with the names: `elab.functions` is keyed by
+                // the bare name design-wide and keeps the FIRST registration,
+                // so a call to a helper the instance declares itself
+                // (`calcBaseAddrs`) otherwise folded through another module's
+                // same-named function, with the wrong parameters.
+                let own_funcs: Vec<&FunctionDeclaration> = UNIT_FUNCTION_SITES.with(|u| {
                     let u = u.borrow();
                     sub_mod
                         .items()
@@ -1875,17 +1880,30 @@ pub(super) fn inline_instantiation_items(
                                     fd.span.end,
                                 )) =>
                             {
-                                Some(fd.name.name.name.clone())
+                                Some(fd.as_ref())
                             }
                             _ => None,
                         })
                         .collect()
                 });
+                let local_funcs: HashSet<String> = own_funcs
+                    .iter()
+                    .map(|fd| fd.name.name.name.clone())
+                    .collect();
+                let local_bodies: HashMap<String, FunctionDeclaration> = own_funcs
+                    .into_iter()
+                    .map(|fd| (fd.name.name.name.clone(), fd.clone()))
+                    .collect();
                 let mut prev_local_funcs =
                     Some(CONST_FN_LOCAL_FUNCS.with(|c| c.replace(Some(local_funcs))));
+                let mut prev_local_bodies =
+                    Some(CONST_FN_LOCAL_BODIES.with(|c| c.replace(Some(local_bodies))));
                 let _local_funcs = scopeguard_lite(move || {
                     if let Some(prev) = prev_local_funcs.take() {
                         CONST_FN_LOCAL_FUNCS.with(|c| *c.borrow_mut() = prev);
+                    }
+                    if let Some(prev) = prev_local_bodies.take() {
+                        CONST_FN_LOCAL_BODIES.with(|c| *c.borrow_mut() = prev);
                     }
                 });
                 let mut inst_types: HashMap<String, DataType> = HashMap::default();
@@ -4043,14 +4061,32 @@ pub(super) fn inline_instantiation_items(
                                         width,
                                         is_signed,
                                         direction: Some(pd.direction),
-                                        value: default_port_value(
-                                            Some(pd.direction),
-                                            Some(eff_pd_dt),
-                                            width,
-                                            port_is_real,
-                                            port_decl_net_type(pd),
-                                            &elab.typedef_types,
-                                        ).into(),
+                                        value: match (&pd.direction, &decl.init) {
+                                            // §23.2.2.4: an output variable port starts at its
+                                            // declaration initializer, as in the ANSI form.
+                                            (PortDirection::Output, Some(init))
+                                                if decl.dimensions.is_empty() =>
+                                            {
+                                                if port_is_real {
+                                                    Value::from_f64(
+                                                        eval_const_expr_val(init, &sub_merged_params)
+                                                            .to_f64(),
+                                                    )
+                                                } else {
+                                                    eval_const_expr_val(init, &sub_merged_params)
+                                                        .resize(width)
+                                                }
+                                            }
+                                            _ => default_port_value(
+                                                Some(pd.direction),
+                                                Some(eff_pd_dt),
+                                                width,
+                                                port_is_real,
+                                                port_decl_net_type(pd),
+                                                &elab.typedef_types,
+                                            ),
+                                        }
+                                        .into(),
                                         is_real: port_is_real,
                                         type_name: pd_type_name,
                                     },
@@ -4942,14 +4978,33 @@ pub(super) fn inline_instantiation_items(
                                         existing.is_signed = is_signed;
                                         existing.is_real = decl_is_real;
                                         existing.type_name = dd_type_name;
-                                        existing.value = default_port_value(
-                                            existing.direction,
-                                            Some(&dd.data_type),
-                                            width,
-                                            decl_is_real,
-                                            None,
-                                            &elab.typedef_types,
-                                        ).into();
+                                        existing.value = match (existing.direction, &decl.init) {
+                                            // §23.2.2.1, §23.2.2.4: `output tx; logic tx = 1;`
+                                            // keeps the initializer of the variable that
+                                            // completes the output port.
+                                            (Some(PortDirection::Output), Some(init))
+                                                if decl.dimensions.is_empty() =>
+                                            {
+                                                if decl_is_real {
+                                                    Value::from_f64(
+                                                        eval_const_expr_val(init, &sub_merged_params)
+                                                            .to_f64(),
+                                                    )
+                                                } else {
+                                                    eval_const_expr_val(init, &sub_merged_params)
+                                                        .resize(width)
+                                                }
+                                            }
+                                            _ => default_port_value(
+                                                existing.direction,
+                                                Some(&dd.data_type),
+                                                width,
+                                                decl_is_real,
+                                                None,
+                                                &elab.typedef_types,
+                                            ),
+                                        }
+                                        .into();
                                     }
                                     if is_type_two_state_resolved(
                                         &dd.data_type,
