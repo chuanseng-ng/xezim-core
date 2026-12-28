@@ -1195,6 +1195,10 @@ struct Switch {
     on_states: Vec<(String, String, bool)>,
     off_states: Vec<String>,
     error_states: Vec<String>,
+    /// IEEE 1801 §6.22 `-ack_port {port net [function]}`: the net the switch
+    /// acknowledges on and the function of the control ports it follows (empty:
+    /// the switch is conducting).
+    acks: Vec<(String, String, String)>,
 }
 
 /// IEEE 1801 §6.41/§6.44: one positional tuple formed from the
@@ -2132,7 +2136,7 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
         // acknowledgements, explicit supply-set references or command
         // refinement. These are accepted and reported, not applied.
         "create_power_switch",
-        &["supply_set", "ack_port", "ack_delay", "update"],
+        &["supply_set", "ack_delay", "update"],
     ),
     (
         // IEEE 1801 §6.24/§6.20/§6.25: these are published options that this
@@ -3849,6 +3853,7 @@ fn parse_upf_file(
                 let mut on_states = Vec::new();
                 let mut off_states = Vec::new();
                 let mut error_states = Vec::new();
+                let mut acks: Vec<(String, String, String)> = Vec::new();
                 let mut instances = Vec::new();
                 // IEEE 1801 §6.23: `-switch_type` defaults to coarse_grain.
                 // IEEE 1801-2015 (UPF 3.0) introduced the option; an earlier
@@ -3906,6 +3911,17 @@ fn parse_upf_file(
                             }
                             i += 2;
                         }
+                        "-ack_port" => {
+                            let l = list(&words[i + 1]);
+                            if let (Some(port), Some(net)) = (l.first(), l.get(1)) {
+                                acks.push((
+                                    port.clone(),
+                                    model.scoped(net),
+                                    l.get(2).cloned().unwrap_or_default(),
+                                ));
+                            }
+                            i += 2;
+                        }
                         "-off_state" | "-error_state" => {
                             let l = list(&words[i + 1]);
                             if let Some(expr) = l.get(1) {
@@ -3954,6 +3970,7 @@ fn parse_upf_file(
                     on_states,
                     off_states,
                     error_states,
+                    acks,
                 });
             }
             "set_isolation" => {
@@ -7662,6 +7679,21 @@ fn generate(
         items.push_str(&format!(
             "  always_comb begin\n    bit invalid, conducting, full_on;\n    real voltage;\n    invalid = 0;\n    conducting = 0;\n    full_on = 0;\n    voltage = 0.0;\n{contributions}    {output_id}_v = invalid ? 0.0 : voltage;\n    {output_id}_partial = !invalid && conducting && !full_on;\n    {output_id} = invalid ? 1'bx : conducting;\n  end\n"
         ));
+        // IEEE 1801 §6.22: the acknowledge net follows the function of the
+        // control ports (the switch being on when none is given). An unknown
+        // control makes it unknown.
+        for (_, net, function) in &sw.acks {
+            let (value, unknown) = if function.trim().is_empty() {
+                (format!("({output_id} === 1'b1)"), format!("({output_id} === 1'bx)"))
+            } else {
+                let (expr, unknown) = bool_expr(function, &ctrl, &mut warnings);
+                (format!("(({expr}) === 1'b1)"), unknown)
+            };
+            items.push_str(&format!(
+                "  always @* force {} = ({unknown}) ? 1'bx : ({value} ? 1'b1 : 1'b0);\n",
+                hier(net)
+            ));
+        }
         let state = state_name(&output_id);
         if let [(port, _)] = sw.controls.as_slice() {
             let sig = &ctrl[port];
@@ -11137,6 +11169,46 @@ set_retention ret -domain PD -elements {q}
         assert!(release < load, "the load must follow the release:\n{items}");
     }
 
+    /// IEEE 1801 §6.22 (core#28): `-ack_port {port net function}` drives the
+    /// acknowledge net with the function of the control ports; it used to be
+    /// parsed and left unread, so the net stayed X.
+    #[test]
+    fn power_switch_ack_port_drives_its_net() {
+        let design = "
+module top;
+  logic ctl = 0;
+  logic ack;
+  logic busy;
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VDD_SW
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_switch sw -domain PD -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {c ctl} -on_state {on vin {c}} -off_state {off {!c}} -ack_port {a ack {c}} -ack_port {b busy {!c}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-ack_port is parsed but has no effect"),
+            "the option is modelled now:\n{report}"
+        );
+        assert!(
+            glue.items.contains("always @* force ack = ")
+                && glue.items.contains("always @* force busy = "),
+            "each acknowledge net must be driven:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("(ctl) === 1'b1"),
+            "the ack follows the control function:\n{}",
+            glue.items
+        );
+    }
+
     /// IEEE 1801 §6.18: `create_logic_net` and `create_logic_port` are modelled
     /// so `connect_logic_net` can be validated; before this change both were
     /// reported as unmodelled and every connection was accepted unreported.
@@ -13114,7 +13186,7 @@ create_power_domain PD -elements {.}
 create_supply_net VDD
 create_supply_net VSS
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
-create_power_switch SW -domain PD -input_supply_port {vin VDD} -output_supply_port {vout VDD} -control_port {en en} -on_state {on vin {en}} -element typoBAD -switch_type coarse_grain -ack_port {vack ack {en}}
+create_power_switch SW -domain PD -input_supply_port {vin VDD} -output_supply_port {vout VDD} -control_port {en en} -on_state {on vin {en}} -element typoBAD -switch_type coarse_grain -ack_delay {vack 1}
 set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal en
 set_isolation_control iso0 -domain PD -isolation_signal en -element typoBAD2
 set_retention ret0 -domain PD -elements {.} -save_signal {en high}
@@ -13142,7 +13214,7 @@ set_retention_control ret0 -domain PD -save_signal {en high} -element typoBAD3
         );
         assert!(
             report.contains(
-                "'create_power_switch' SW: -ack_port is parsed but has no effect in this subset"
+                "'create_power_switch' SW: -ack_delay is parsed but has no effect in this subset"
             ),
             "listed but unmodelled switch options must be reported:\n{report}"
         );
